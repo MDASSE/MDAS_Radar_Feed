@@ -41,10 +41,133 @@ export default function Radar({
   const radarLinesRef = useRef<RadarLine[]>([]);
   const targetsRef = useRef<RadarTarget[]>([]);
   const sweepHistoryRef = useRef<RadarLine[]>([]); // Store sweep history for persistence
+  const mapDrawnRef = useRef<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   
   // Use maxRange from packet if available, otherwise use prop or default
   const maxRange = radarPacket?.maxRangeMeters ?? maxRangeProp ?? 10000;
+
+  // Map settings (user-configurable)
+  const [mapCenterLat, setMapCenterLat] = useState<number>(37.7749);   // San Francisco area - good maritime demo location
+  const [mapCenterLng, setMapCenterLng] = useState<number>(-122.4194);
+  const mapZoom = 11; // Fixed zoom level
+  const [latInput, setLatInput] = useState<string>('37.7749');
+  const [lngInput, setLngInput] = useState<string>('-122.4194');
+
+  // Cache for loaded map tiles so we don't re-download them
+  const mapTilesCache = useRef<Map<string, HTMLImageElement>>(new Map());
+
+  // Handle coordinate input submission
+  const handleCoordinateSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const lat = parseFloat(latInput);
+    const lng = parseFloat(lngInput);
+    
+    if (!isNaN(lat) && !isNaN(lng) && 
+        lat >= -90 && lat <= 90 && 
+        lng >= -180 && lng <= 180) {
+      setMapCenterLat(lat);
+      setMapCenterLng(lng);
+      // Clear map cache when coordinates change significantly
+      mapTilesCache.current.clear();
+      mapDrawnRef.current = false;
+    } else {
+      setError('Invalid coordinates. Lat: -90 to 90, Lng: -180 to 180');
+      setTimeout(() => setError(null), 3000);
+    }
+  };
+
+  // Convert lat/lng to pixel coordinates (Web Mercator projection)
+  const latLngToPixel = (lat: number, lng: number, zoom: number, tileSize: number = 256) => {
+    const n = Math.pow(2, zoom);
+    const latRad = (lat * Math.PI) / 180;
+    const x = ((lng + 180) / 360) * n * tileSize;
+    const y = ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * n * tileSize;
+    return { x, y };
+  };
+
+  // Load a map tile from OpenStreetMap
+  const loadMapTile = async (x: number, y: number, z: number): Promise<HTMLImageElement | null> => {
+    const tileKey = `${z}/${x}/${y}`;
+
+    // Check cache
+    if (mapTilesCache.current.has(tileKey)) {
+      return mapTilesCache.current.get(tileKey)!;
+    }
+
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        mapTilesCache.current.set(tileKey, img);
+        // Simple cache size limit
+        if (mapTilesCache.current.size > 100) {
+          const firstKey = mapTilesCache.current.keys().next().value;
+          if (firstKey) {
+            mapTilesCache.current.delete(firstKey);
+          }
+        }
+        resolve(img);
+      };
+      img.onerror = () => {
+        resolve(null);
+      };
+      img.src = `https://tile.openstreetmap.org/${z}/${x}/${y}.png`;
+    });
+  };
+
+  // Draw map background into the map canvas
+  const drawMap = async (
+    ctx: CanvasRenderingContext2D, 
+    centerLat: number, 
+    centerLng: number, 
+    zoom: number, 
+    canvasWidth: number, 
+    canvasHeight: number
+  ) => {
+    const tileSize = 256;
+    const centerPixel = latLngToPixel(centerLat, centerLng, zoom, tileSize);
+
+    // Pixel coordinates of the top-left and bottom-right of the canvas
+    const topLeftPixel = {
+      x: centerPixel.x - canvasWidth / 2,
+      y: centerPixel.y - canvasHeight / 2
+    };
+    const bottomRightPixel = {
+      x: centerPixel.x + canvasWidth / 2,
+      y: centerPixel.y + canvasHeight / 2
+    };
+
+    const topLeftTile = {
+      x: Math.floor(topLeftPixel.x / tileSize),
+      y: Math.floor(topLeftPixel.y / tileSize)
+    };
+    const bottomRightTile = {
+      x: Math.floor(bottomRightPixel.x / tileSize),
+      y: Math.floor(bottomRightPixel.y / tileSize)
+    };
+
+    for (let x = topLeftTile.x; x <= bottomRightTile.x; x++) {
+      for (let y = topLeftTile.y; y <= bottomRightTile.y; y++) {
+        const tile = await loadMapTile(x, y, zoom);
+        if (tile) {
+          const drawX = x * tileSize - topLeftPixel.x;
+          const drawY = y * tileSize - topLeftPixel.y;
+          ctx.drawImage(tile, drawX, drawY);
+        }
+      }
+    }
+
+    // Overlay center coordinates for context
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+    ctx.font = '11px monospace';
+    ctx.textAlign = 'left';
+    ctx.fillText(
+      `Center: ${centerLat.toFixed(4)}°, ${centerLng.toFixed(4)}°`, 
+      10, 
+      20
+    );
+  };
 
   // Process targets prop or radar packet data when it changes
   useEffect(() => {
@@ -103,6 +226,34 @@ export default function Radar({
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
+
+    // Pre-load map tiles in background and draw immediately
+    const preloadMap = async () => {
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      
+      // Draw fallback background first
+      ctx.fillStyle = '#1e3a5f';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      
+      try {
+        await drawMap(
+          ctx, 
+          mapCenterLat, 
+          mapCenterLng, 
+          mapZoom, 
+          canvas.width, 
+          canvas.height
+        );
+        mapDrawnRef.current = true;
+        console.log('Map loaded successfully');
+      } catch (error) {
+        console.error('Error loading map:', error);
+        // Keep fallback background
+      }
+    };
+
+    void preloadMap();
 
     const drawGrid = (ctx: CanvasRenderingContext2D, centerX: number, centerY: number, size: number) => {
       ctx.strokeStyle = 'rgba(0, 255, 255, 0.3)';
@@ -229,8 +380,75 @@ export default function Radar({
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
 
-      // Clear canvas
-      ctx.fillStyle = '#001122';
+      // Always redraw map background each frame (tiles are cached, so it's fast)
+      // Clear canvas first
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      
+      // Draw map from cache if available
+      const tileSize = 256;
+      const centerPixel = latLngToPixel(mapCenterLat, mapCenterLng, mapZoom, tileSize);
+      const topLeftPixel = {
+        x: centerPixel.x - canvas.width / 2,
+        y: centerPixel.y - canvas.height / 2
+      };
+      const topLeftTile = {
+        x: Math.floor(topLeftPixel.x / tileSize),
+        y: Math.floor(topLeftPixel.y / tileSize)
+      };
+        const bottomRightTile = {
+          x: Math.floor((centerPixel.x + canvas.width / 2) / tileSize),
+          y: Math.floor((centerPixel.y + canvas.height / 2) / tileSize)
+        };
+
+        // Draw fallback background
+        ctx.fillStyle = '#1e3a5f';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        // Draw map tiles from cache
+        let tilesDrawn = 0;
+        for (let x = topLeftTile.x; x <= bottomRightTile.x; x++) {
+          for (let y = topLeftTile.y; y <= bottomRightTile.y; y++) {
+            const tileKey = `${mapZoom}/${x}/${y}`;
+            const tile = mapTilesCache.current.get(tileKey);
+            if (tile) {
+              const drawX = x * tileSize - topLeftPixel.x;
+              const drawY = y * tileSize - topLeftPixel.y;
+              ctx.drawImage(tile, drawX, drawY);
+              tilesDrawn++;
+            } else {
+              // Load tile asynchronously if not in cache
+              loadMapTile(x, y, mapZoom).then(tile => {
+                if (tile) {
+                  mapTilesCache.current.set(tileKey, tile);
+                }
+              });
+            }
+          }
+        }
+
+      // Update map drawn flag if we have tiles
+      if (tilesDrawn > 0) {
+        mapDrawnRef.current = true;
+      }
+
+      // Draw coordinate label with high contrast
+      ctx.font = 'bold 13px monospace';
+      ctx.textAlign = 'left';
+      const coordText = `Center: ${mapCenterLat.toFixed(4)}°, ${mapCenterLng.toFixed(4)}° | Zoom: ${mapZoom}`;
+      
+      // Draw strong black outline for maximum readability
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.9)';
+      ctx.lineWidth = 4;
+      ctx.lineJoin = 'round';
+      ctx.miterLimit = 2;
+      ctx.strokeText(coordText, 10, 20);
+      
+      // Draw bright cyan fill to match radar theme
+      ctx.fillStyle = '#00FFFF'; // Bright cyan
+      ctx.fillText(coordText, 10, 20);
+
+      // Draw a very subtle semi-transparent overlay to make radar more visible (but keep map visible)
+      ctx.fillStyle = 'rgba(0, 17, 34, 0.2)';
       ctx.fillRect(0, 0, canvas.width, canvas.height);
 
       // Draw grid
@@ -285,7 +503,7 @@ export default function Radar({
       }
       canvas.removeEventListener('click', handleClick);
     };
-  }, [maxRange, showSweepLines, onTargetSelect]);
+  }, [maxRange, showSweepLines, onTargetSelect, mapCenterLat, mapCenterLng, mapZoom]);
 
   return (
     <div className="relative bg-slate-900 rounded-lg shadow-lg p-8">
@@ -297,6 +515,48 @@ export default function Radar({
           </div>
         </div>
       )}
+
+      {/* Coordinate Input Controls */}
+      <div className="absolute top-4 left-4 z-20 bg-slate-800 bg-opacity-90 rounded-lg p-4 shadow-lg border border-cyan-500">
+        <form onSubmit={handleCoordinateSubmit}>
+          <div className="text-cyan-400 text-sm font-semibold mb-2">Map Center</div>
+          <div className="flex gap-2 items-end">
+            <div className="flex-1">
+              <label className="block text-xs text-white font-semibold mb-1">Latitude: </label>
+              <input
+                type="number"
+                step="any"
+                value={latInput}
+                onChange={(e) => setLatInput(e.target.value)}
+                className="w-full px-2 py-1 bg-slate-700 text-white rounded text-sm border border-slate-600 focus:border-cyan-500 focus:outline-none"
+                placeholder="37.7749"
+              />
+            </div>
+            <div className="flex-1">
+              <label className="block text-xs text-white font-semibold mb-1">Longitude: </label>
+              <input
+                type="number"
+                step="any"
+                value={lngInput}
+                onChange={(e) => setLngInput(e.target.value)}
+                className="w-full px-2 py-1 bg-slate-700 text-white rounded text-sm border border-slate-600 focus:border-cyan-500 focus:outline-none"
+                placeholder="-122.4194"
+              />
+            </div>
+            <div className="flex items-end">
+              <button
+                type="submit"
+                className="px-4 py-1 bg-blue-700 hover:bg-blue-600 text-white rounded text-sm font-semibold transition-colors shadow-md mb-0.5"
+                style={{ backgroundColor: '#1d4ed8', height: '33px' }}
+              >
+                Update
+              </button>
+            </div>
+          </div>
+        </form>
+      </div>
+
+      {/* Single canvas with map background and radar overlay */}
       <canvas
         ref={canvasRef}
         width={800}
